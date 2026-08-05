@@ -44,7 +44,7 @@ async fn handle_asset(full_path: warp::filters::path::FullPath) -> Result<impl w
             let mime = match asset_path {
                 "/" | "/index.html" => "text/html; charset=utf-8",
                 "/app.js" | "app.js" => "application/javascript; charset=utf-8",
-                "/style.css" | "style.css" => "text/css; charset=utf-8",
+                "/css/xterm.css" | "css/xterm.css" => "text/css; charset=utf-8",
                 _ => "application/octet-stream",
             };
             warp::reply::with_header(body, "content-type", mime).into_response()
