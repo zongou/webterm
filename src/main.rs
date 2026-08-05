@@ -112,7 +112,7 @@ async fn run_pty_connection(socket: warp::ws::WebSocket) -> anyhow::Result<()> {
                 match event.kind.as_str() {
                     "resize" => {
                         if let (Some(cols), Some(rows)) = (event.cols, event.rows) {
-                            let mut guard = master_writer.lock().await;
+                            let guard = master_writer.lock().await;
                             guard.resize(PtySize {
                                 cols,
                                 rows,
