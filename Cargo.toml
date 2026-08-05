@@ -1,14 +1,17 @@
 [package]
-name = "websh"
+name = "webterm"
 version = "0.1.0"
 edition = "2024"
 build = "build.rs"
 
 [dependencies]
 anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+crypto-common = "0.2.2"
 futures = "0.3"
-portable-pty = "0.7"
+generic-array = "0.14.9"
+portable-pty = "0.9.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }
-warp = "0.3"
+warp = { version = "0.4.3", features = ["websocket", "server"] }
