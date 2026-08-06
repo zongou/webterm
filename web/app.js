@@ -41,12 +41,13 @@ window.onload = (() => {
 
     function applyConfig(config) {
         const nextConfig = { ...defaults, ...config };
-
+        
         term.options.fontSize = nextConfig.fontSize;
         term.options.fontFamily = nextConfig.fontFamily;
         term.options.cursorBlink = nextConfig.cursorBlink;
         term.options.cursorStyle = nextConfig.cursorStyle;
         term.options.theme = nextConfig.theme;
+        sendResize();
 
         if (nextConfig.fullscreen) {
             if (document.fullscreenElement === null) {
