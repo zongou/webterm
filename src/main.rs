@@ -174,32 +174,32 @@ mod tests {
         assert!(result.unwrap().is_none());
     }
 
-    // #[test]
-    // fn loads_terminal_config_with_camel_case_keys() {
-    //     let unique_id = SystemTime::now()
-    //         .duration_since(UNIX_EPOCH)
-    //         .unwrap()
-    //         .as_nanos();
-    //     let temp_dir = std::env::temp_dir().join(format!("webterm-config-{unique_id}"));
-    //     fs::create_dir_all(&temp_dir).unwrap();
-    //     let config_path = temp_dir.join("config.json");
+    #[test]
+    fn loads_terminal_config_with_camel_case_keys() {
+        let unique_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("webterm-config-{unique_id}"));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let config_path = temp_dir.join("config.json");
 
-    //     fs::write(
-    //         &config_path,
-    //         r#"{"fontSize":20,"fontFamily":"Courier New","theme":{"background":"#111111"},"cursorBlink":false,"cursorStyle":"underline","fullscreen":true,"enableSixel":false}"#,
-    //     )
-    //     .unwrap();
+        fs::write(
+            &config_path,
+            r##"{"fontSize":20,"fontFamily":"Courier New","theme":{"background":"#111111"},"cursorBlink":false,"cursorStyle":"underline","fullscreen":true,"enableSixel":false}"##,
+        )
+        .unwrap();
 
-    //     let config = load_terminal_config(&config_path).unwrap();
-    //     assert_eq!(config.font_size, 20);
-    //     assert_eq!(config.font_family, "Courier New");
-    //     assert!(!config.cursor_blink);
-    //     assert_eq!(config.cursor_style, "underline");
-    //     assert!(config.fullscreen);
-    //     assert!(!config.enable_sixel);
+        let config = load_terminal_config(&config_path).unwrap();
+        assert_eq!(config.font_size, 20);
+        assert_eq!(config.font_family, "Courier New");
+        assert!(!config.cursor_blink);
+        assert_eq!(config.cursor_style, "underline");
+        assert!(config.fullscreen);
+        assert!(!config.enable_sixel);
 
-    //     fs::remove_dir_all(temp_dir).unwrap();
-    // }
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
 }
 
 #[tokio::main]
