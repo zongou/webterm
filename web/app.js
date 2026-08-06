@@ -1,27 +1,29 @@
 window.onload = (() => {
-    const term = new Terminal({
-        cursorStyle: "block",
-        cursorBlink: true,
+    const defaults = {
         fontSize: 14,
+        fontFamily: "monospace",
         theme: { background: "#000000" },
+        cursorBlink: true,
+        cursorStyle: "block",
+        fullscreen: false,
+        enableSixel: true,
+    };
+
+    const term = new Terminal({
+        cursorStyle: defaults.cursorStyle,
+        cursorBlink: defaults.cursorBlink,
+        fontSize: defaults.fontSize,
+        fontFamily: defaults.fontFamily,
+        theme: defaults.theme,
     });
+
+    let imageAddon = null;
+    let imageAddonLoaded = false;
 
     term.options.allowProposedApi = true;
     const fitAddon = new FitAddon.FitAddon();
     const uincode11Addon = new Unicode11Addon.Unicode11Addon();
     const webglAddon = new WebglAddon.WebglAddon();
-    const imageAddon = new ImageAddon.ImageAddon({
-        enableSizeReports: true, // whether to enable CSI t reports (see below)
-        pixelLimit: 16777216, // max. pixel size of a single image
-        sixelSupport: true, // enable sixel support
-        sixelScrolling: true, // whether to scroll on image output
-        sixelPaletteLimit: 256, // initial sixel palette size
-        sixelSizeLimit: 25000000, // size limit of a single sixel sequence
-        storageLimit: 128, // FIFO storage limit in MB
-        showPlaceholder: true, // whether to show a placeholder for evicted images
-        iipSupport: true, // enable iTerm IIP support
-        iipSizeLimit: 20000000, // size limit of a single IIP sequence
-    });
 
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(`${scheme}//${location.host}/ws`);
@@ -37,6 +39,51 @@ window.onload = (() => {
         socket.send(payload);
     }
 
+    function applyConfig(config) {
+        const nextConfig = { ...defaults, ...config };
+
+        term.options.fontSize = nextConfig.fontSize;
+        term.options.fontFamily = nextConfig.fontFamily;
+        term.options.cursorBlink = nextConfig.cursorBlink;
+        term.options.cursorStyle = nextConfig.cursorStyle;
+        term.options.theme = nextConfig.theme;
+
+        if (nextConfig.fullscreen) {
+            if (document.fullscreenElement === null) {
+                document.documentElement.requestFullscreen().catch(() => {});
+            }
+        } else if (document.fullscreenElement !== null) {
+            document.exitFullscreen().catch(() => {});
+        }
+
+        if (nextConfig.enableSixel) {
+            if (!imageAddonLoaded) {
+                imageAddon = new ImageAddon.ImageAddon({
+                    enableSizeReports: true,
+                    pixelLimit: 16777216,
+                    sixelSupport: true,
+                    sixelScrolling: true,
+                    sixelPaletteLimit: 256,
+                    sixelSizeLimit: 25000000,
+                    storageLimit: 128,
+                    showPlaceholder: true,
+                    iipSupport: true,
+                    iipSizeLimit: 20000000,
+                });
+                term.loadAddon(imageAddon);
+                imageAddonLoaded = true;
+            }
+        } else if (imageAddonLoaded && imageAddon) {
+            try {
+                term.unloadAddon(imageAddon);
+            } catch (error) {
+                console.warn("failed to unload image addon", error);
+            }
+            imageAddon = null;
+            imageAddonLoaded = false;
+        }
+    }
+
     socket.addEventListener("open", () => {
         const terminalElement = document.getElementById("terminal");
         term.open(terminalElement);
@@ -45,12 +92,21 @@ window.onload = (() => {
         term.loadAddon(uincode11Addon);
         term.loadAddon(webglAddon);
         term.loadAddon(new WebLinksAddon.WebLinksAddon());
-        term.loadAddon(imageAddon);
+        applyConfig(defaults);
         sendResize();
     });
 
     socket.addEventListener("message", (event) => {
         if (typeof event.data === "string") {
+            try {
+                const parsed = JSON.parse(event.data);
+                if (parsed && parsed.type === "config") {
+                    applyConfig(parsed.config);
+                    return;
+                }
+            } catch (error) {
+                // fall through and write raw terminal output
+            }
             term.write(event.data);
         } else {
             term.write(new TextDecoder().decode(event.data));

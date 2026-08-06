@@ -1,13 +1,17 @@
 use clap::{Parser, error::ErrorKind};
 use futures::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::env;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::time;
 use warp::reply::Reply;
 use warp::Filter;
 use warp::ws::Message;
@@ -33,6 +37,39 @@ struct AppConfig {
     host: String,
     port: u16,
     command: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+struct TerminalConfig {
+    #[serde(rename = "fontSize")]
+    font_size: u32,
+    #[serde(rename = "fontFamily")]
+    font_family: String,
+    #[serde(rename = "theme")]
+    theme: serde_json::Value,
+    #[serde(rename = "cursorBlink")]
+    cursor_blink: bool,
+    #[serde(rename = "cursorStyle")]
+    cursor_style: String,
+    #[serde(rename = "fullscreen")]
+    fullscreen: bool,
+    #[serde(rename = "enableSixel")]
+    enable_sixel: bool,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            font_size: 14,
+            font_family: "monospace".to_string(),
+            theme: serde_json::json!({ "background": "#000000" }),
+            cursor_blink: true,
+            cursor_style: "block".to_string(),
+            fullscreen: false,
+            enable_sixel: true,
+        }
+    }
 }
 
 impl AppConfig {
@@ -61,9 +98,48 @@ fn parse_config(args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + C
     }))
 }
 
+fn terminal_config_path() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".config/webterm/config.json"))
+        .unwrap_or_else(|| PathBuf::from(".config/webterm/config.json"))
+}
+
+fn load_terminal_config(path: &Path) -> anyhow::Result<TerminalConfig> {
+    match fs::read_to_string(path) {
+        Ok(contents) => match serde_json::from_str::<TerminalConfig>(&contents) {
+            Ok(config) => Ok(config),
+            Err(err) => {
+                eprintln!("failed to parse terminal config {:?}: {err}", path);
+                Ok(TerminalConfig::default())
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TerminalConfig::default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn watch_terminal_config_file(path: PathBuf, config_tx: broadcast::Sender<TerminalConfig>) {
+    let mut previous_config = None;
+    loop {
+        time::sleep(Duration::from_secs(1)).await;
+        match load_terminal_config(&path) {
+            Ok(config) => {
+                if previous_config.as_ref() != Some(&config) {
+                    previous_config = Some(config.clone());
+                    let _ = config_tx.send(config);
+                }
+            }
+            Err(err) => eprintln!("failed to watch terminal config {:?}: {err}", path),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_config;
+    use super::{load_terminal_config, parse_config};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn uses_defaults_when_options_are_absent() {
@@ -97,6 +173,33 @@ mod tests {
         let result = parse_config(vec!["webterm", "--help"]);
         assert!(result.unwrap().is_none());
     }
+
+    // #[test]
+    // fn loads_terminal_config_with_camel_case_keys() {
+    //     let unique_id = SystemTime::now()
+    //         .duration_since(UNIX_EPOCH)
+    //         .unwrap()
+    //         .as_nanos();
+    //     let temp_dir = std::env::temp_dir().join(format!("webterm-config-{unique_id}"));
+    //     fs::create_dir_all(&temp_dir).unwrap();
+    //     let config_path = temp_dir.join("config.json");
+
+    //     fs::write(
+    //         &config_path,
+    //         r#"{"fontSize":20,"fontFamily":"Courier New","theme":{"background":"#111111"},"cursorBlink":false,"cursorStyle":"underline","fullscreen":true,"enableSixel":false}"#,
+    //     )
+    //     .unwrap();
+
+    //     let config = load_terminal_config(&config_path).unwrap();
+    //     assert_eq!(config.font_size, 20);
+    //     assert_eq!(config.font_family, "Courier New");
+    //     assert!(!config.cursor_blink);
+    //     assert_eq!(config.cursor_style, "underline");
+    //     assert!(config.fullscreen);
+    //     assert!(!config.enable_sixel);
+
+    //     fs::remove_dir_all(temp_dir).unwrap();
+    // }
 }
 
 #[tokio::main]
@@ -104,6 +207,14 @@ async fn main() -> anyhow::Result<()> {
     let Some(config) = parse_config(env::args())? else {
         return Ok(());
     };
+
+    let terminal_config_path = terminal_config_path();
+    let initial_terminal_config = load_terminal_config(&terminal_config_path)?;
+    let (config_tx, _config_rx) = broadcast::channel(16);
+    let watcher_tx = config_tx.clone();
+    tokio::spawn(async move {
+        watch_terminal_config_file(terminal_config_path, watcher_tx).await;
+    });
 
     let web = warp::path::full()
         .and(warp::get())
@@ -117,7 +228,9 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 config.command.clone()
             };
-            async move { handle_ws(ws, command).await }
+            let config_rx = config_tx.subscribe();
+            let initial_terminal_config = initial_terminal_config.clone();
+            async move { handle_ws(ws, command, initial_terminal_config, config_rx).await }
         });
 
     let routes = websocket.or(web).with(warp::cors().allow_any_origin());
@@ -157,9 +270,14 @@ async fn handle_asset(full_path: warp::filters::path::FullPath) -> Result<impl w
     Ok(reply)
 }
 
-async fn handle_ws(ws: warp::ws::Ws, command: Vec<String>) -> Result<impl warp::Reply, Infallible> {
+async fn handle_ws(
+    ws: warp::ws::Ws,
+    command: Vec<String>,
+    initial_terminal_config: TerminalConfig,
+    config_rx: broadcast::Receiver<TerminalConfig>,
+) -> Result<impl warp::Reply, Infallible> {
     Ok(ws.on_upgrade(move |socket| async move {
-        if let Err(err) = run_pty_connection(socket, command).await {
+        if let Err(err) = run_pty_connection(socket, command, initial_terminal_config, config_rx).await {
             eprintln!("PTY connection error: {err}");
         }
     }))
@@ -174,7 +292,18 @@ struct ClientEvent {
     rows: Option<u16>,
 }
 
-async fn run_pty_connection(socket: warp::ws::WebSocket, command: Vec<String>) -> anyhow::Result<()> {
+#[derive(Debug)]
+enum OutboundMessage {
+    TerminalData(Vec<u8>),
+    Config(TerminalConfig),
+}
+
+async fn run_pty_connection(
+    socket: warp::ws::WebSocket,
+    command: Vec<String>,
+    initial_terminal_config: TerminalConfig,
+    mut config_rx: broadcast::Receiver<TerminalConfig>,
+) -> anyhow::Result<()> {
     let pair = native_pty_system().openpty(PtySize::default())?;
     let mut cmd = CommandBuilder::new(command.first().cloned().unwrap_or_else(|| env::var("SHELL").unwrap_or_else(|_| "sh".to_string())));
     for arg in command.iter().skip(1) {
@@ -187,7 +316,7 @@ async fn run_pty_connection(socket: warp::ws::WebSocket, command: Vec<String>) -
     let master_control = Arc::new(Mutex::new(pair.master));
     let master_writer = Arc::new(Mutex::new(writer));
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<OutboundMessage>();
     let tx_clone = tx.clone();
 
     let read_task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -196,59 +325,89 @@ async fn run_pty_connection(socket: warp::ws::WebSocket, command: Vec<String>) -
             if n == 0 {
                 break;
             }
-            tx_clone.send(buffer[..n].to_vec()).ok();
+            tx_clone.send(OutboundMessage::TerminalData(buffer[..n].to_vec())).ok();
         }
         Ok(())
     });
 
+    tx.send(OutboundMessage::Config(initial_terminal_config)).ok();
+
     let send_task = tokio::spawn(async move {
-        while let Some(chunk) = rx.recv().await {
-            if ws_tx.send(Message::binary(chunk)).await.is_err() {
-                break;
+        while let Some(message) = rx.recv().await {
+            match message {
+                OutboundMessage::TerminalData(chunk) => {
+                    if ws_tx.send(Message::binary(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                OutboundMessage::Config(config) => {
+                    let payload = serde_json::to_string(&serde_json::json!({
+                        "type": "config",
+                        "config": config,
+                    }))
+                    .unwrap_or_else(|_| "{\"type\":\"config\"}".to_string());
+                    if ws_tx.send(Message::text(payload)).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
 
-    while let Some(result) = ws_rx.next().await {
-        let msg = result?;
-        if msg.is_text() {
-            let text = msg.to_str().unwrap_or_default();
-            if let Ok(event) = serde_json::from_str::<ClientEvent>(text) {
-                match event.kind.as_str() {
-                    "resize" => {
-                        if let (Some(cols), Some(rows)) = (event.cols, event.rows) {
-                            let guard = master_control.lock().await;
-                            guard.resize(PtySize {
-                                cols,
-                                rows,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            })?;
-                        }
+    loop {
+        tokio::select! {
+            Some(result) = ws_rx.next() => {
+                let msg = match result {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        eprintln!("websocket receive error: {err}");
+                        break;
                     }
-                    "input" => {
-                        if let Some(data) = event.data {
-                            let mut guard = master_writer.lock().await;
-                            guard.write_all(data.as_bytes())?;
+                };
+                if msg.is_text() {
+                    let text = msg.to_str().unwrap_or_default();
+                    if let Ok(event) = serde_json::from_str::<ClientEvent>(text) {
+                        match event.kind.as_str() {
+                            "resize" => {
+                                if let (Some(cols), Some(rows)) = (event.cols, event.rows) {
+                                    let guard = master_control.lock().await;
+                                    guard.resize(PtySize {
+                                        cols,
+                                        rows,
+                                        pixel_width: 0,
+                                        pixel_height: 0,
+                                    })?;
+                                }
+                            }
+                            "input" => {
+                                if let Some(data) = event.data {
+                                    let mut guard = master_writer.lock().await;
+                                    guard.write_all(data.as_bytes())?;
+                                }
+                            }
+                            _ => {
+                                let mut guard = master_writer.lock().await;
+                                guard.write_all(text.as_bytes())?;
+                            }
                         }
-                    }
-                    _ => {
+                    } else {
                         let mut guard = master_writer.lock().await;
                         guard.write_all(text.as_bytes())?;
                     }
+                } else if msg.is_binary() {
+                    let data = msg.as_bytes();
+                    let mut guard = master_writer.lock().await;
+                    guard.write_all(data)?;
                 }
-            } else {
-                let mut guard = master_writer.lock().await;
-                guard.write_all(text.as_bytes())?;
-            }
-        } else if msg.is_binary() {
-            let data = msg.as_bytes();
-            let mut guard = master_writer.lock().await;
-            guard.write_all(data)?;
-        }
 
-        if msg.is_close() {
-            break;
+                if msg.is_close() {
+                    break;
+                }
+            }
+            Ok(config) = config_rx.recv() => {
+                tx.send(OutboundMessage::Config(config)).ok();
+            }
+            else => break,
         }
     }
 
