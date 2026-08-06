@@ -6,7 +6,7 @@ window.onload = (() => {
         cursorBlink: true,
         cursorStyle: "block",
         fullscreen: false,
-        enableSixel: true,
+        enableSixel: false,
     };
 
     const term = new Terminal({
@@ -76,7 +76,7 @@ window.onload = (() => {
             }
         } else if (imageAddonLoaded && imageAddon) {
             try {
-                term.unloadAddon(imageAddon);
+                imageAddon.dispose();
             } catch (error) {
                 console.warn("failed to unload image addon", error);
             }

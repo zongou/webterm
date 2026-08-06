@@ -25,7 +25,7 @@ struct CliArgs {
     #[arg(short = 'i', long, default_value = "0.0.0.0")]
     host: String,
 
-    #[arg(short = 'p', long, default_value_t = 7681)]
+    #[arg(short = 'p', long, default_value_t = 9999)]
     port: u16,
 
     #[arg(trailing_var_arg = true)]
