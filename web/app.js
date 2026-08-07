@@ -40,22 +40,33 @@ window.onload = (() => {
     }
 
     function applyConfig(config) {
+        for (const [key, value] of Object.entries(config)) {
+            if (term.options.hasOwnProperty(key)) {
+                if (term.options[key] !== value) {
+                    console.log(`update term ${key} ${term.options[key]} => ${value}`)
+                    term.options[key] = value
+                }
+            }
+        }
+
+
         const nextConfig = { ...defaults, ...config };
-        
-        term.options.fontSize = nextConfig.fontSize;
-        term.options.fontFamily = nextConfig.fontFamily;
-        term.options.cursorBlink = nextConfig.cursorBlink;
-        term.options.cursorStyle = nextConfig.cursorStyle;
-        term.options.theme = nextConfig.theme;
-        term.options.scrollback = nextConfig.scrollback;
+
+        // term.options.fontSize = nextConfig.fontSize;
+        // term.options.fontFamily = nextConfig.fontFamily;
+        // term.options.cursorBlink = nextConfig.cursorBlink;
+        // term.options.cursorStyle = nextConfig.cursorStyle;
+        // term.options.theme = nextConfig.theme;
+        // term.options.scrollback = nextConfig.scrollback;
         sendResize();
+
 
         if (nextConfig.fullscreen) {
             if (document.fullscreenElement === null) {
-                document.documentElement.requestFullscreen().catch(() => {});
+                document.documentElement.requestFullscreen().catch(() => { });
             }
         } else if (document.fullscreenElement !== null) {
-            document.exitFullscreen().catch(() => {});
+            document.exitFullscreen().catch(() => { });
         }
 
         if (nextConfig.enableSixel) {
@@ -108,8 +119,9 @@ window.onload = (() => {
                 }
             } catch (error) {
                 // fall through and write raw terminal output
+                console.log("failed to parse json");
+                console.log(event.data);
             }
-            term.write(event.data);
         } else {
             term.write(new TextDecoder().decode(event.data));
         }
