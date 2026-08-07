@@ -211,7 +211,6 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let terminal_config_path = terminal_config_path();
-    let initial_terminal_config = load_terminal_config(&terminal_config_path)?;
     let (config_tx, _config_rx) = broadcast::channel(16);
     let watcher_tx = config_tx.clone();
     tokio::spawn(async move {
@@ -231,8 +230,7 @@ async fn main() -> anyhow::Result<()> {
                 config.command.clone()
             };
             let config_rx = config_tx.subscribe();
-            let initial_terminal_config = initial_terminal_config.clone();
-            async move { handle_ws(ws, command, initial_terminal_config, config_rx).await }
+            async move { handle_ws(ws, command, config_rx).await }
         });
 
     let routes = websocket.or(web).with(warp::cors().allow_any_origin());
@@ -275,11 +273,10 @@ async fn handle_asset(full_path: warp::filters::path::FullPath) -> Result<impl w
 async fn handle_ws(
     ws: warp::ws::Ws,
     command: Vec<String>,
-    initial_terminal_config: Option<TerminalConfig>,
     config_rx: broadcast::Receiver<Option<TerminalConfig>>,
 ) -> Result<impl warp::Reply, Infallible> {
     Ok(ws.on_upgrade(move |socket| async move {
-        if let Err(err) = run_pty_connection(socket, command, initial_terminal_config, config_rx).await {
+        if let Err(err) = run_pty_connection(socket, command, config_rx).await {
             eprintln!("PTY connection error: {err}");
         }
     }))
@@ -303,7 +300,6 @@ enum OutboundMessage {
 async fn run_pty_connection(
     socket: warp::ws::WebSocket,
     command: Vec<String>,
-    initial_terminal_config: Option<TerminalConfig>,
     mut config_rx: broadcast::Receiver<Option<TerminalConfig>>,
 ) -> anyhow::Result<()> {
     let pair = native_pty_system().openpty(PtySize::default())?;
