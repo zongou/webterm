@@ -1,7 +1,6 @@
 use clap::{Parser, error::ErrorKind};
 use futures::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::env;
 use std::fs;
@@ -39,42 +38,6 @@ struct AppConfig {
     command: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-struct TerminalConfig {
-    #[serde(rename = "fontSize")]
-    font_size: u32,
-    #[serde(rename = "fontFamily")]
-    font_family: String,
-    #[serde(rename = "theme")]
-    theme: serde_json::Value,
-    #[serde(rename = "cursorBlink")]
-    cursor_blink: bool,
-    #[serde(rename = "cursorStyle")]
-    cursor_style: String,
-    #[serde(rename = "fullscreen")]
-    fullscreen: bool,
-    #[serde(rename = "enableSixel")]
-    enable_sixel: bool,
-    #[serde(rename = "scrollback")]
-    scroll_back: u32,
-}
-
-impl Default for TerminalConfig {
-    fn default() -> Self {
-        Self {
-            font_size: 14,
-            font_family: "monospace".to_string(),
-            theme: serde_json::json!({ "background": "#000000" }),
-            cursor_blink: true,
-            cursor_style: "block".to_string(),
-            fullscreen: false,
-            enable_sixel: true,
-            scroll_back: 1000,
-        }
-    }
-}
-
 impl AppConfig {
     fn default_command() -> Vec<String> {
         let shell = env::var("SHELL").unwrap_or_else(|_| "sh".to_string());
@@ -108,29 +71,36 @@ fn terminal_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".config/webterm/config.json"))
 }
 
-fn load_terminal_config(path: &Path) -> anyhow::Result<Option<TerminalConfig>> {
+fn load_terminal_config_file(path: &Path) -> anyhow::Result<Option<String>> {
     match fs::read_to_string(path) {
-        Ok(contents) => match serde_json::from_str::<TerminalConfig>(&contents) {
-            Ok(config) => Ok(Some(config)),
-            Err(err) => {
-                eprintln!("failed to parse terminal config {:?}: {err}", path);
-                Ok(None)
-            }
-        },
+        Ok(contents) => Ok(Some(contents)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
 }
 
-async fn watch_terminal_config_file(path: PathBuf, config_tx: broadcast::Sender<Option<TerminalConfig>>) {
-    let mut previous_config = None;
+async fn watch_terminal_config_file(path: PathBuf, config_tx: broadcast::Sender<Option<String>>) {
+    let mut previous_file_hash = None;
+    
     loop {
         time::sleep(Duration::from_secs(1)).await;
-        match load_terminal_config(&path) {
-            Ok(config) => {
-                if previous_config != config {
-                    previous_config = config.clone();
-                    let _ = config_tx.send(config);
+        
+        match load_terminal_config_file(&path) {
+            Ok(Some(contents)) => {
+                // Calculate a simple hash/checksum of the file contents
+                let current_hash = calculate_file_hash(&contents);
+                
+                // Only send if the file has changed
+                if previous_file_hash != Some(current_hash) {
+                    previous_file_hash = Some(current_hash);
+                    let _ = config_tx.send(Some(contents));
+                }
+            }
+            Ok(None) => {
+                // File doesn't exist - send None if previously existed
+                if previous_file_hash.is_some() {
+                    previous_file_hash = None;
+                    let _ = config_tx.send(None);
                 }
             }
             Err(err) => eprintln!("failed to watch terminal config {:?}: {err}", path),
@@ -138,9 +108,18 @@ async fn watch_terminal_config_file(path: PathBuf, config_tx: broadcast::Sender<
     }
 }
 
+fn calculate_file_hash(contents: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    use std::collections::hash_map::DefaultHasher;
+    
+    let mut hasher = DefaultHasher::new();
+    contents.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{load_terminal_config, parse_config};
+    use super::{load_terminal_config_file, parse_config, calculate_file_hash};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -178,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_terminal_config_with_camel_case_keys() {
+    fn loads_terminal_config_file_contents() {
         let unique_id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -187,23 +166,29 @@ mod tests {
         fs::create_dir_all(&temp_dir).unwrap();
         let config_path = temp_dir.join("config.json");
 
-        fs::write(
-            &config_path,
-            r##"{"fontSize":20,"fontFamily":"Courier New","theme":{"background":"#111111"},"cursorBlink":false,"cursorStyle":"underline","fullscreen":true,"enableSixel":false}"##,
-        )
-        .unwrap();
+        let config_content = r##"{"fontSize":20,"fontFamily":"Courier New","theme":{"background":"#111111"},"cursorBlink":false,"cursorStyle":"underline","fullscreen":true,"enableSixel":false}"##;
+        fs::write(&config_path, config_content).unwrap();
 
-        let config = load_terminal_config(&config_path).unwrap();
+        let config = load_terminal_config_file(&config_path).unwrap();
         assert!(config.is_some());
-        let config = config.unwrap();
-        assert_eq!(config.font_size, 20);
-        assert_eq!(config.font_family, "Courier New");
-        assert!(!config.cursor_blink);
-        assert_eq!(config.cursor_style, "underline");
-        assert!(config.fullscreen);
-        assert!(!config.enable_sixel);
+        let loaded_content = config.unwrap();
+        assert_eq!(loaded_content, config_content);
 
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[test]
+    fn calculates_file_hash() {
+        let content1 = "test content";
+        let content2 = "test content";
+        let content3 = "different content";
+        
+        let hash1 = calculate_file_hash(content1);
+        let hash2 = calculate_file_hash(content2);
+        let hash3 = calculate_file_hash(content3);
+        
+        assert_eq!(hash1, hash2);
+        assert_ne!(hash1, hash3);
     }
 }
 
@@ -276,7 +261,7 @@ async fn handle_asset(full_path: warp::filters::path::FullPath) -> Result<impl w
 async fn handle_ws(
     ws: warp::ws::Ws,
     command: Vec<String>,
-    config_rx: broadcast::Receiver<Option<TerminalConfig>>,
+    config_rx: broadcast::Receiver<Option<String>>,
 ) -> Result<impl warp::Reply, Infallible> {
     Ok(ws.on_upgrade(move |socket| async move {
         if let Err(err) = run_pty_connection(socket, command, config_rx).await {
@@ -285,7 +270,7 @@ async fn handle_ws(
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 struct ClientEvent {
     #[serde(rename = "type")]
     kind: String,
@@ -297,13 +282,13 @@ struct ClientEvent {
 #[derive(Debug)]
 enum OutboundMessage {
     TerminalData(Vec<u8>),
-    Config(Option<TerminalConfig>),
+    Config(Option<String>),
 }
 
 async fn run_pty_connection(
     socket: warp::ws::WebSocket,
     command: Vec<String>,
-    mut config_rx: broadcast::Receiver<Option<TerminalConfig>>,
+    mut config_rx: broadcast::Receiver<Option<String>>,
 ) -> anyhow::Result<()> {
     let pair = native_pty_system().openpty(PtySize::default())?;
     let mut cmd = CommandBuilder::new(command.first().cloned().unwrap_or_else(|| env::var("SHELL").unwrap_or_else(|_| "sh".to_string())));
@@ -321,10 +306,11 @@ async fn run_pty_connection(
     let tx_clone = tx.clone();
 
     let terminal_config_path = terminal_config_path();
-    let initial_terminal_config = load_terminal_config(&terminal_config_path)?;
-    // Only send config if it exists
-    if let Some(config) = initial_terminal_config {
-        tx.send(OutboundMessage::Config(Some(config))).ok();
+    let initial_terminal_config = load_terminal_config_file(&terminal_config_path)?;
+    
+    // Send initial config if file exists
+    if let Some(config_content) = initial_terminal_config {
+        tx.send(OutboundMessage::Config(Some(config_content))).ok();
     }
 
     let read_task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -347,16 +333,25 @@ async fn run_pty_connection(
                     }
                 }
                 OutboundMessage::Config(config) => {
-                    // Only send config if it exists
-                    if let Some(config) = config {
-                        let payload = serde_json::to_string(&serde_json::json!({
-                            "type": "config",
-                            "config": config,
-                        }))
-                        .unwrap_or_else(|_| "{\"type\":\"config\"}".to_string());
-                        if ws_tx.send(Message::text(payload)).await.is_err() {
-                            break;
+                    let payload = match config {
+                        Some(config_content) => {
+                            // Send the raw JSON file content
+                            serde_json::json!({
+                                "type": "config",
+                                "config": config_content,
+                            }).to_string()
                         }
+                        None => {
+                            // Send empty config
+                            serde_json::json!({
+                                "type": "config",
+                                "config": "",
+                            }).to_string()
+                        }
+                    };
+                    
+                    if ws_tx.send(Message::text(payload)).await.is_err() {
+                        break;
                     }
                 }
             }

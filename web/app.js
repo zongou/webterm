@@ -103,7 +103,7 @@ window.onload = (() => {
             try {
                 const parsed = JSON.parse(event.data);
                 if (parsed && parsed.type === "config") {
-                    applyConfig(parsed.config);
+                    applyConfig(JSON.parse(parsed.config));
                     return;
                 }
             } catch (error) {
