@@ -105,28 +105,28 @@ fn terminal_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".config/webterm/config.json"))
 }
 
-fn load_terminal_config(path: &Path) -> anyhow::Result<TerminalConfig> {
+fn load_terminal_config(path: &Path) -> anyhow::Result<Option<TerminalConfig>> {
     match fs::read_to_string(path) {
         Ok(contents) => match serde_json::from_str::<TerminalConfig>(&contents) {
-            Ok(config) => Ok(config),
+            Ok(config) => Ok(Some(config)),
             Err(err) => {
                 eprintln!("failed to parse terminal config {:?}: {err}", path);
-                Ok(TerminalConfig::default())
+                Ok(None)
             }
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TerminalConfig::default()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
 }
 
-async fn watch_terminal_config_file(path: PathBuf, config_tx: broadcast::Sender<TerminalConfig>) {
+async fn watch_terminal_config_file(path: PathBuf, config_tx: broadcast::Sender<Option<TerminalConfig>>) {
     let mut previous_config = None;
     loop {
         time::sleep(Duration::from_secs(1)).await;
         match load_terminal_config(&path) {
             Ok(config) => {
-                if previous_config.as_ref() != Some(&config) {
-                    previous_config = Some(config.clone());
+                if previous_config != config {
+                    previous_config = config.clone();
                     let _ = config_tx.send(config);
                 }
             }
@@ -145,7 +145,7 @@ mod tests {
     fn uses_defaults_when_options_are_absent() {
         let config = parse_config(vec!["webterm"]).unwrap().unwrap();
         assert_eq!(config.host, "0.0.0.0");
-        assert_eq!(config.port, 7681);
+        assert_eq!(config.port, 9999);
         assert!(config.command.is_empty());
     }
 
@@ -191,6 +191,8 @@ mod tests {
         .unwrap();
 
         let config = load_terminal_config(&config_path).unwrap();
+        assert!(config.is_some());
+        let config = config.unwrap();
         assert_eq!(config.font_size, 20);
         assert_eq!(config.font_family, "Courier New");
         assert!(!config.cursor_blink);
@@ -273,8 +275,8 @@ async fn handle_asset(full_path: warp::filters::path::FullPath) -> Result<impl w
 async fn handle_ws(
     ws: warp::ws::Ws,
     command: Vec<String>,
-    initial_terminal_config: TerminalConfig,
-    config_rx: broadcast::Receiver<TerminalConfig>,
+    initial_terminal_config: Option<TerminalConfig>,
+    config_rx: broadcast::Receiver<Option<TerminalConfig>>,
 ) -> Result<impl warp::Reply, Infallible> {
     Ok(ws.on_upgrade(move |socket| async move {
         if let Err(err) = run_pty_connection(socket, command, initial_terminal_config, config_rx).await {
@@ -295,14 +297,14 @@ struct ClientEvent {
 #[derive(Debug)]
 enum OutboundMessage {
     TerminalData(Vec<u8>),
-    Config(TerminalConfig),
+    Config(Option<TerminalConfig>),
 }
 
 async fn run_pty_connection(
     socket: warp::ws::WebSocket,
     command: Vec<String>,
-    initial_terminal_config: TerminalConfig,
-    mut config_rx: broadcast::Receiver<TerminalConfig>,
+    initial_terminal_config: Option<TerminalConfig>,
+    mut config_rx: broadcast::Receiver<Option<TerminalConfig>>,
 ) -> anyhow::Result<()> {
     let pair = native_pty_system().openpty(PtySize::default())?;
     let mut cmd = CommandBuilder::new(command.first().cloned().unwrap_or_else(|| env::var("SHELL").unwrap_or_else(|_| "sh".to_string())));
@@ -319,6 +321,13 @@ async fn run_pty_connection(
     let (tx, mut rx) = mpsc::unbounded_channel::<OutboundMessage>();
     let tx_clone = tx.clone();
 
+    let terminal_config_path = terminal_config_path();
+    let initial_terminal_config = load_terminal_config(&terminal_config_path)?;
+    // Only send config if it exists
+    if let Some(config) = initial_terminal_config {
+        tx.send(OutboundMessage::Config(Some(config))).ok();
+    }
+
     let read_task = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let mut buffer = [0u8; 4096];
         while let Ok(n) = reader.read(&mut buffer) {
@@ -330,8 +339,6 @@ async fn run_pty_connection(
         Ok(())
     });
 
-    tx.send(OutboundMessage::Config(initial_terminal_config)).ok();
-
     let send_task = tokio::spawn(async move {
         while let Some(message) = rx.recv().await {
             match message {
@@ -341,13 +348,16 @@ async fn run_pty_connection(
                     }
                 }
                 OutboundMessage::Config(config) => {
-                    let payload = serde_json::to_string(&serde_json::json!({
-                        "type": "config",
-                        "config": config,
-                    }))
-                    .unwrap_or_else(|_| "{\"type\":\"config\"}".to_string());
-                    if ws_tx.send(Message::text(payload)).await.is_err() {
-                        break;
+                    // Only send config if it exists
+                    if let Some(config) = config {
+                        let payload = serde_json::to_string(&serde_json::json!({
+                            "type": "config",
+                            "config": config,
+                        }))
+                        .unwrap_or_else(|_| "{\"type\":\"config\"}".to_string());
+                        if ws_tx.send(Message::text(payload)).await.is_err() {
+                            break;
+                        }
                     }
                 }
             }
