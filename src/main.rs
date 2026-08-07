@@ -56,6 +56,8 @@ struct TerminalConfig {
     fullscreen: bool,
     #[serde(rename = "enableSixel")]
     enable_sixel: bool,
+    #[serde(rename = "scrollback")]
+    scroll_back: u32,
 }
 
 impl Default for TerminalConfig {
@@ -68,6 +70,7 @@ impl Default for TerminalConfig {
             cursor_style: "block".to_string(),
             fullscreen: false,
             enable_sixel: true,
+            scroll_back: 1000,
         }
     }
 }

@@ -47,6 +47,7 @@ window.onload = (() => {
         term.options.cursorBlink = nextConfig.cursorBlink;
         term.options.cursorStyle = nextConfig.cursorStyle;
         term.options.theme = nextConfig.theme;
+        term.options.scrollback = nextConfig.scrollback;
         sendResize();
 
         if (nextConfig.fullscreen) {
