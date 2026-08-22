@@ -323,6 +323,7 @@ async fn run_pty_connection(
     for arg in command.iter().skip(1) {
         cmd.arg(arg);
     }
+    cmd.cwd(std::env::current_dir()?);
     let _child = pair.slave.spawn_command(cmd)?;
     let mut reader = pair.master.try_clone_reader()?;
     let writer = pair.master.take_writer()?;
