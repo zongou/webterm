@@ -1,19 +1,24 @@
+use axum::{
+    extract::{ws::WebSocket, ws::Message, Request},
+    extract::ws::WebSocketUpgrade,
+    response::Response,
+    routing::get,
+    Router,
+};
+use axum::http::StatusCode;
+use tower_http::cors::CorsLayer;
 use clap::{Parser, error::ErrorKind};
 use futures::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use std::convert::Infallible;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::ToSocketAddrs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio::time;
-use warp::reply::Reply;
-use warp::Filter;
-use warp::ws::Message;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 
@@ -205,36 +210,39 @@ async fn main() -> anyhow::Result<()> {
         watch_terminal_config_file(terminal_config_path, watcher_tx).await;
     });
 
-    let web = warp::path::full()
-        .and(warp::get())
-        .and_then(handle_asset);
+    let app_config = Arc::new(config.clone());
+    let config_tx_clone = config_tx.clone();
 
-    let websocket = warp::path("ws")
-        .and(warp::ws())
-        .and_then(move |ws| {
-            let command = if config.command.is_empty() {
+    let app = Router::new()
+        .route("/ws", get(move |ws: WebSocketUpgrade| {
+            let command = if app_config.command.is_empty() {
                 AppConfig::default_command()
             } else {
-                config.command.clone()
+                app_config.command.clone()
             };
-            let config_rx = config_tx.subscribe();
-            async move { handle_ws(ws, command, config_rx).await }
-        });
+            let config_rx = config_tx_clone.subscribe();
+            async move {
+                ws.on_upgrade(move |socket| async move {
+                    if let Err(err) = run_pty_connection(socket, command, config_rx).await {
+                        eprintln!("PTY connection error: {err}");
+                    }
+                })
+            }
+        }))
+        .route("/*path", get(handle_asset))
+        .route("/", get(handle_asset))
+        .layer(CorsLayer::permissive());
 
-    let routes = websocket.or(web).with(warp::cors().allow_any_origin());
-
-    let addr = format!("{}:{}", config.host, config.port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("could not resolve host {}", config.host))?;
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
 
     println!("Starting webterm on http://{}:{}", config.host, config.port);
-    warp::serve(routes).run(addr).await;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
     Ok(())
 }
 
-async fn handle_asset(full_path: warp::filters::path::FullPath) -> Result<impl warp::Reply, Infallible> {
-    let path = full_path.as_str();
+async fn handle_asset(request: Request) -> Response {
+    let path = request.uri().path();
     let asset_path = if path == "/" { "/" } else { path };
 
     let body = get_asset(asset_path).or_else(|| {
@@ -242,7 +250,7 @@ async fn handle_asset(full_path: warp::filters::path::FullPath) -> Result<impl w
         get_asset(fallback)
     });
 
-    let reply: warp::reply::Response = match body {
+    match body {
         Some(body) => {
             let mime = match asset_path {
                 "/" | "/index.html" => "text/html; charset=utf-8",
@@ -250,24 +258,17 @@ async fn handle_asset(full_path: warp::filters::path::FullPath) -> Result<impl w
                 "/css/xterm.css" | "css/xterm.css" => "text/css; charset=utf-8",
                 _ => "application/octet-stream",
             };
-            warp::reply::with_header(body, "content-type", mime).into_response()
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", mime)
+                .body(body.into())
+                .unwrap()
         }
-        None => warp::reply::with_status("Not Found", warp::http::StatusCode::NOT_FOUND).into_response(),
-    };
-
-    Ok(reply)
-}
-
-async fn handle_ws(
-    ws: warp::ws::Ws,
-    command: Vec<String>,
-    config_rx: broadcast::Receiver<Option<String>>,
-) -> Result<impl warp::Reply, Infallible> {
-    Ok(ws.on_upgrade(move |socket| async move {
-        if let Err(err) = run_pty_connection(socket, command, config_rx).await {
-            eprintln!("PTY connection error: {err}");
-        }
-    }))
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body("Not Found".into())
+            .unwrap(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -286,7 +287,7 @@ enum OutboundMessage {
 }
 
 async fn run_pty_connection(
-    socket: warp::ws::WebSocket,
+    socket: WebSocket,
     command: Vec<String>,
     mut config_rx: broadcast::Receiver<Option<String>>,
 ) -> anyhow::Result<()> {
@@ -328,7 +329,7 @@ async fn run_pty_connection(
         while let Some(message) = rx.recv().await {
             match message {
                 OutboundMessage::TerminalData(chunk) => {
-                    if ws_tx.send(Message::binary(chunk)).await.is_err() {
+                    if ws_tx.send(Message::Binary(chunk)).await.is_err() {
                         break;
                     }
                 }
@@ -350,7 +351,7 @@ async fn run_pty_connection(
                         }
                     };
                     
-                    if ws_tx.send(Message::text(payload)).await.is_err() {
+                    if ws_tx.send(Message::Text(payload)).await.is_err() {
                         break;
                     }
                 }
@@ -368,44 +369,45 @@ async fn run_pty_connection(
                         break;
                     }
                 };
-                if msg.is_text() {
-                    let text = msg.to_str().unwrap_or_default();
-                    if let Ok(event) = serde_json::from_str::<ClientEvent>(text) {
-                        match event.kind.as_str() {
-                            "resize" => {
-                                if let (Some(cols), Some(rows)) = (event.cols, event.rows) {
-                                    let guard = master_control.lock().await;
-                                    guard.resize(PtySize {
-                                        cols,
-                                        rows,
-                                        pixel_width: 0,
-                                        pixel_height: 0,
-                                    })?;
+                match msg {
+                    Message::Text(text) => {
+                        if let Ok(event) = serde_json::from_str::<ClientEvent>(&text) {
+                            match event.kind.as_str() {
+                                "resize" => {
+                                    if let (Some(cols), Some(rows)) = (event.cols, event.rows) {
+                                        let guard = master_control.lock().await;
+                                        guard.resize(PtySize {
+                                            cols,
+                                            rows,
+                                            pixel_width: 0,
+                                            pixel_height: 0,
+                                        })?;
+                                    }
                                 }
-                            }
-                            "input" => {
-                                if let Some(data) = event.data {
+                                "input" => {
+                                    if let Some(data) = event.data {
+                                        let mut guard = master_writer.lock().await;
+                                        guard.write_all(data.as_bytes())?;
+                                    }
+                                }
+                                _ => {
                                     let mut guard = master_writer.lock().await;
-                                    guard.write_all(data.as_bytes())?;
+                                    guard.write_all(text.as_bytes())?;
                                 }
                             }
-                            _ => {
-                                let mut guard = master_writer.lock().await;
-                                guard.write_all(text.as_bytes())?;
-                            }
+                        } else {
+                            let mut guard = master_writer.lock().await;
+                            guard.write_all(text.as_bytes())?;
                         }
-                    } else {
-                        let mut guard = master_writer.lock().await;
-                        guard.write_all(text.as_bytes())?;
                     }
-                } else if msg.is_binary() {
-                    let data = msg.as_bytes();
-                    let mut guard = master_writer.lock().await;
-                    guard.write_all(data)?;
-                }
-
-                if msg.is_close() {
-                    break;
+                    Message::Binary(data) => {
+                        let mut guard = master_writer.lock().await;
+                        guard.write_all(&data)?;
+                    }
+                    Message::Close(_) => {
+                        break;
+                    }
+                    _ => {}
                 }
             }
             Ok(config) = config_rx.recv() => {
